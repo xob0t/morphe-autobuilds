@@ -3,7 +3,7 @@
 
   "patches_repo": "xob0t/morphe-patches",
   "patches_use_prerelease": false,
-  "cli_repo": "MorpheApp/morphe-cli",
+  "cli_repo": "MorpheApp/morphe-desktop",
 
   "release_tag": "latest",
   "release_title": "Morphe patched APKs (latest)",

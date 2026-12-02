@@ -436,10 +436,10 @@ COMPATIBILITY_ARGS=()
 if [ "$QUALIFICATION" = "true" ]; then
   COMPATIBILITY_ARGS+=(--force)
 fi
+rm -f "$WORK/result.json"
 set +e
 java -jar "$MORPHE_CLI" patch \
   "${COMPATIBILITY_ARGS[@]}" \
-  --bytecode-mode STRIP_SAFE \
   --exclusive \
   "${ENABLE_ARGS[@]}" \
   --patches="$MPP" \
@@ -452,6 +452,10 @@ RC=$?
 set -e
 endg
 if [ $RC -ne 0 ]; then
+  if [ ! -s "$WORK/result.json" ]; then
+    echo "::error::$NAME $VNAME failed before producing a patch result report (rc=$RC) — CLI/tooling error; not filing a patch-failure issue." >&2
+    out built false; out failed false; out version "$VNAME"; exit $RC
+  fi
   # Name the patch(es) morphe-cli reported as failed.
   FAILED=$(jq -r '.failedPatches[]? | (.name // .patch.name // .patch // empty) | strings' "$WORK/result.json" 2>/dev/null | paste -sd, - || true)
   echo "::error::$NAME $VNAME failed to patch (rc=$RC). Failed patch(es): ${FAILED:-unknown}." >&2
