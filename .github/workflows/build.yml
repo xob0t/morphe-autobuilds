@@ -36,6 +36,10 @@ jobs:
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
       release_tag: ${{ steps.gen.outputs.release_tag }}
+      cli_repo: ${{ steps.gen.outputs.cli_repo }}
+      cli_tag: ${{ steps.gen.outputs.cli_tag }}
+      cli_asset: ${{ steps.gen.outputs.cli_asset }}
+      cli_sha256: ${{ steps.gen.outputs.cli_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - id: gen
@@ -43,6 +47,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WANT: ${{ github.event.inputs.app || 'all' }}
         run: |
+          source scripts/gh_retry.sh
           if [ "$WANT" = "all" ] || [ -z "$WANT" ]; then
             M=$(jq -c '{include: [.apps[] | {id, name, keystore_secret}]}' config/apps.json)
           else
@@ -50,11 +55,22 @@ jobs:
           fi
           TAG=$(jq -r '.release_tag' config/apps.json)
           TITLE=$(jq -r '.release_title // "Morphe patched APKs"' config/apps.json)
+          CLI_REPO=$(jq -r '.cli_repo' config/apps.json)
+          CLI_META=$(gh_retry gh release view --repo "$CLI_REPO" --json tagName,assets)
+          CLI_TAG=$(jq -er '.tagName' <<<"$CLI_META")
+          CLI_ASSET=$(jq -er '[.assets[] | select(.name | endswith("-all.jar"))][0].name' <<<"$CLI_META")
+          CLI_SHA256=$(jq -r --arg name "$CLI_ASSET" \
+            '.assets[] | select(.name == $name) | (.digest // "") | ltrimstr("sha256:")' <<<"$CLI_META")
           echo "matrix=$M" >>"$GITHUB_OUTPUT"
           echo "release_tag=$TAG" >>"$GITHUB_OUTPUT"
+          echo "cli_repo=$CLI_REPO" >>"$GITHUB_OUTPUT"
+          echo "cli_tag=$CLI_TAG" >>"$GITHUB_OUTPUT"
+          echo "cli_asset=$CLI_ASSET" >>"$GITHUB_OUTPUT"
+          echo "cli_sha256=$CLI_SHA256" >>"$GITHUB_OUTPUT"
           echo "$M"
+          echo "CLI: $CLI_REPO @ $CLI_TAG ($CLI_ASSET)"
           # Ensure the single rolling release exists for the serialized publisher.
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if ! gh_retry gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "$TITLE" --notes "Building…"
           fi
 
@@ -79,12 +95,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_PATCH_TAG: ${{ github.event.client_payload.patch_tag || '' }}
         run: |
+          source scripts/gh_retry.sh
           REPO=$(jq -r '.patches_repo' config/apps.json)
           PRE=$(jq -r '.patches_use_prerelease' config/apps.json)
           if [ "$PRE" = "true" ]; then
-            TAG=$(gh release list --repo "$REPO" --limit 1 --json tagName --jq '.[0].tagName')
+            TAG=$(gh_retry gh release list --repo "$REPO" --limit 1 --json tagName --jq '.[0].tagName')
           else
-            TAG=$(gh release list --repo "$REPO" --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
+            TAG=$(gh_retry gh release list --repo "$REPO" --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
           fi
           if [ -n "$DISPATCH_PATCH_TAG" ] && [ "$TAG" != "$DISPATCH_PATCH_TAG" ]; then
             echo "::error::Dispatched patch tag $DISPATCH_PATCH_TAG is not the current stable tag $TAG."
@@ -94,15 +111,20 @@ jobs:
           echo "tag=$TAG" >>"$GITHUB_OUTPUT"
           echo "Patches: $REPO @ $TAG"
 
-      - name: Download morphe-cli + patches bundle
+      - name: Cache morphe-cli
+        uses: actions/cache@v4
+        with:
+          path: tools/${{ needs.setup.outputs.cli_asset }}
+          key: morphe-cli-${{ needs.setup.outputs.cli_tag }}-${{ needs.setup.outputs.cli_sha256 || needs.setup.outputs.cli_asset }}
+
+      - name: Download patches bundle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          source scripts/gh_retry.sh
           mkdir -p tools
-          CLI_REPO=$(jq -r '.cli_repo' config/apps.json)
-          gh release download --repo "$CLI_REPO" --pattern '*-all.jar' --dir tools --clobber
-          gh release download "${{ steps.mpp.outputs.tag }}" --repo "${{ steps.mpp.outputs.repo }}" --pattern 'patches-*.mpp' --dir tools --clobber
-          gh api \
+          gh_retry gh release download "${{ steps.mpp.outputs.tag }}" --repo "${{ steps.mpp.outputs.repo }}" --pattern 'patches-*.mpp' --dir tools --clobber
+          gh_retry gh api \
             "repos/${{ steps.mpp.outputs.repo }}/contents/patches-list.json?ref=${{ steps.mpp.outputs.tag }}" \
             -H "Accept: application/vnd.github.raw+json" \
             > tools/patches-list.json
@@ -138,9 +160,13 @@ jobs:
           STATE_OUT: ${{ runner.temp }}/publication-${{ matrix.id }}/state-${{ matrix.id }}.json
           QUALIFICATION_OUT: ${{ runner.temp }}/qualification-${{ matrix.id }}.json
           PATCH_TAG: ${{ steps.mpp.outputs.tag }}
+          CLI_REPO: ${{ needs.setup.outputs.cli_repo }}
+          CLI_TAG: ${{ needs.setup.outputs.cli_tag }}
+          CLI_ASSET: ${{ needs.setup.outputs.cli_asset }}
+          CLI_SHA256: ${{ needs.setup.outputs.cli_sha256 }}
           PROMOTION_QUALIFICATION: ${{ toJson(github.event.client_payload.qualification) }}
         run: |
-          export MORPHE_CLI=$(ls "${{ github.workspace }}"/tools/morphe-desktop-*-all.jar | tail -1)
+          export MORPHE_CLI="${{ github.workspace }}/tools/${CLI_ASSET}"
           export MPP=$(ls "${{ github.workspace }}"/tools/patches-*.mpp | tail -1)
           export PATCHES_METADATA="${{ github.workspace }}/tools/patches-list.json"
           bash scripts/build.sh

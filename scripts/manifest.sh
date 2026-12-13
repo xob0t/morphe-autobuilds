@@ -16,6 +16,8 @@ source "$SCRIPT_DIR/version_policy.sh"
 source "$SCRIPT_DIR/asset_name.sh"
 # shellcheck source=obtainium.sh
 source "$SCRIPT_DIR/obtainium.sh"
+# shellcheck source=gh_retry.sh
+source "$SCRIPT_DIR/gh_retry.sh"
 
 CONFIG="${CONFIG:?CONFIG required}"
 REPOSITORY="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY required}"
@@ -40,7 +42,7 @@ mkdir -p "$WORK" "$VERIFY_DIR"
 
 asset_id() {
   local name=$1
-  gh release view "$RELEASE_TAG" --json assets \
+  gh_retry gh release view "$RELEASE_TAG" --json assets \
     | jq -r --arg name "$name" \
       '.assets[] | select(.name == $name) | .apiUrl | split("/")[-1]' \
     | head -1
@@ -48,7 +50,7 @@ asset_id() {
 
 asset_digest() {
   local name=$1
-  gh release view "$RELEASE_TAG" --json assets \
+  gh_retry gh release view "$RELEASE_TAG" --json assets \
     | jq -r --arg name "$name" \
       '.assets[] | select(.name == $name) | .digest // empty' \
     | head -1
@@ -56,7 +58,7 @@ asset_digest() {
 
 matching_backup_id() {
   local name=$1 digest=$2
-  gh release view "$RELEASE_TAG" --json assets \
+  gh_retry gh release view "$RELEASE_TAG" --json assets \
     | jq -r --arg name "$name" --arg digest "sha256:$digest" '
         [
           .assets[]
@@ -74,7 +76,7 @@ matching_backup_id() {
 }
 
 latest_manifest_backup_id() {
-  gh release view "$RELEASE_TAG" --json assets \
+  gh_retry gh release view "$RELEASE_TAG" --json assets \
     | jq -r '
         [
           .assets[]
@@ -127,7 +129,7 @@ wait_for_asset_id() {
 download_and_verify() {
   local name=$1 expected=$2 destination=$3 actual
   rm -f "$destination"
-  gh release download "$RELEASE_TAG" --pattern "$name" \
+  gh_retry gh release download "$RELEASE_TAG" --pattern "$name" \
     --dir "$(dirname "$destination")" --clobber
   actual=$(sha256sum "$destination" | cut -d' ' -f1)
   if [ "$actual" != "$expected" ]; then
@@ -158,25 +160,29 @@ render_notes() {
 }
 
 # Recover a manifest rename if a runner was terminated in the narrow swap window.
-if [ -z "$(asset_id manifest.json)" ]; then
+MANIFEST_ASSET_ID=$(asset_id manifest.json)
+if [ -z "$MANIFEST_ASSET_ID" ]; then
   stale_manifest_backup_id=$(latest_manifest_backup_id)
   if [ -n "$stale_manifest_backup_id" ]; then
     echo "publisher: restoring manifest.json left by an interrupted publication."
     rename_asset "$stale_manifest_backup_id" manifest.json
+    MANIFEST_ASSET_ID="$stale_manifest_backup_id"
   fi
 fi
 
 # Snapshot and reconcile the currently active publication before starting another
 # transaction. This makes a later run self-heal if a runner was terminated after
 # an asset rename but before its normal EXIT rollback completed.
-gh release download "$RELEASE_TAG" --pattern manifest.json \
-  --dir "$WORK" --clobber 2>/dev/null || true
 APPS='{}'
 HAVE_MANIFEST=false
-if [ -f "$NEW_MANIFEST" ] && jq -e '.apps | type == "object"' "$NEW_MANIFEST" >/dev/null 2>&1; then
-  mv "$NEW_MANIFEST" "$OLD_MANIFEST"
-  APPS=$(jq -c '.apps' "$OLD_MANIFEST")
-  HAVE_MANIFEST=true
+if [ -n "$MANIFEST_ASSET_ID" ]; then
+  gh_retry gh release download "$RELEASE_TAG" --pattern manifest.json \
+    --dir "$WORK" --clobber
+  if [ -f "$NEW_MANIFEST" ] && jq -e '.apps | type == "object"' "$NEW_MANIFEST" >/dev/null 2>&1; then
+    mv "$NEW_MANIFEST" "$OLD_MANIFEST"
+    APPS=$(jq -c '.apps' "$OLD_MANIFEST")
+    HAVE_MANIFEST=true
+  fi
 fi
 
 if [ "$HAVE_MANIFEST" = "true" ]; then
@@ -207,7 +213,7 @@ if [ "$HAVE_MANIFEST" = "true" ]; then
       delete_asset "$name" || echo "::warning::Could not delete unreferenced APK $name"
     fi
   done < <(
-    gh release view "$RELEASE_TAG" --json assets \
+    gh_retry gh release view "$RELEASE_TAG" --json assets \
       | jq -r '.assets[] | select(.name | endswith(".apk")) | .name'
   )
 fi
@@ -225,7 +231,7 @@ if [ "${#STATE_FILES[@]}" -eq 0 ]; then
 fi
 
 # Snapshot release notes for rollback.
-RELEASE_INFO=$(gh release view "$RELEASE_TAG" --json name,body)
+RELEASE_INFO=$(gh_retry gh release view "$RELEASE_TAG" --json name,body)
 OLD_TITLE=$(jq -r '.name // ""' <<<"$RELEASE_INFO")
 jq -r '.body // ""' <<<"$RELEASE_INFO" >"$OLD_NOTES"
 

@@ -27,6 +27,8 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/version_policy.sh"
 # shellcheck source=asset_name.sh
 source "$SCRIPT_DIR/asset_name.sh"
+# shellcheck source=gh_retry.sh
+source "$SCRIPT_DIR/gh_retry.sh"
 
 APP_ID="${APP_ID:?APP_ID required}"
 CONFIG="${CONFIG:?CONFIG required}"
@@ -217,14 +219,19 @@ PREV_CODE=0
 PREV_ETAG=""
 PREV_LEN=""
 PREV_PATCHES=""
-if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-  if gh release download "$RELEASE_TAG" -p manifest.json -D "$WORK" --clobber 2>/dev/null; then
-    # Tolerate a missing/old/malformed manifest (don't let jq abort set -e).
+RELEASE_ASSETS_JSON=""
+if RELEASE_ASSETS_JSON=$(gh_retry gh release view "$RELEASE_TAG" --json assets 2>"$WORK/release-view.err"); then
+  if jq -e '.assets[] | select(.name == "manifest.json")' <<<"$RELEASE_ASSETS_JSON" >/dev/null 2>&1; then
+    gh_retry gh release download "$RELEASE_TAG" -p manifest.json -D "$WORK" --clobber
+    # Tolerate an old/malformed manifest (don't let jq abort set -e).
     PREV_CODE=$(jq -r --arg id "$APP_ID" '.apps[$id].version_code // 0' "$WORK/manifest.json" 2>/dev/null || echo 0)
     PREV_ETAG=$(jq -r --arg id "$APP_ID" '.apps[$id].etag // ""' "$WORK/manifest.json" 2>/dev/null || echo "")
     PREV_LEN=$(jq -r --arg id "$APP_ID" '.apps[$id].content_length // ""' "$WORK/manifest.json" 2>/dev/null || echo "")
     PREV_PATCHES=$(jq -r --arg id "$APP_ID" '.apps[$id].patches_version // ""' "$WORK/manifest.json" 2>/dev/null || echo "")
   fi
+elif ! grep -qi "release not found" "$WORK/release-view.err"; then
+  cat "$WORK/release-view.err" >&2
+  exit 1
 fi
 
 # Rebuild when forced, or when the patches bundle changed since this app's last
@@ -408,7 +415,44 @@ if jq -e --arg app "$APP_ID" --arg version "$VNAME" --argjson code "$VCODE" '
   fi
 fi
 
-# ---- 4. enable EVERY compatible patch (app-specific + universal) -------------
+# ---- 4. ensure morphe-cli + enable EVERY compatible patch --------------------
+ensure_morphe_cli() {
+  local cli_dir actual_sha
+  if [ -s "$MORPHE_CLI" ] && [ -n "${CLI_SHA256:-}" ]; then
+    actual_sha=$(sha256sum "$MORPHE_CLI" | cut -d' ' -f1)
+    if [ "$actual_sha" != "$CLI_SHA256" ]; then
+      echo "::warning::Cached CLI digest mismatch for $MORPHE_CLI (expected $CLI_SHA256, got $actual_sha); re-downloading." >&2
+      rm -f "$MORPHE_CLI"
+    fi
+  fi
+  if [ ! -s "$MORPHE_CLI" ]; then
+    if [ -z "${CLI_REPO:-}" ] || [ -z "${CLI_TAG:-}" ] || [ -z "${CLI_ASSET:-}" ]; then
+      echo "::error::MORPHE_CLI '$MORPHE_CLI' is missing and CLI_REPO/CLI_TAG/CLI_ASSET are not set." >&2
+      return 1
+    fi
+    cli_dir=$(dirname "$MORPHE_CLI")
+    mkdir -p "$cli_dir"
+    gh_retry gh release download "$CLI_TAG" --repo "$CLI_REPO" --pattern "$CLI_ASSET" --dir "$cli_dir" --clobber
+    if [ ! -s "$MORPHE_CLI" ]; then
+      echo "::error::Downloaded CLI asset did not populate '$MORPHE_CLI'." >&2
+      return 1
+    fi
+    if [ -n "${CLI_SHA256:-}" ]; then
+      actual_sha=$(sha256sum "$MORPHE_CLI" | cut -d' ' -f1)
+      if [ "$actual_sha" != "$CLI_SHA256" ]; then
+        echo "::error::CLI digest mismatch for $CLI_ASSET (expected $CLI_SHA256, got $actual_sha)." >&2
+        rm -f "$MORPHE_CLI"
+        return 1
+      fi
+    fi
+  fi
+}
+
+group "Ensure morphe-cli"
+ensure_morphe_cli
+ls -lh "$MORPHE_CLI"
+endg
+
 group "Resolve patch list"
 mapfile -t ALL_PATCHES < <(java -jar "$MORPHE_CLI" list-patches --patches="$MPP" -f "$PACKAGE" 2>/dev/null | strip | sed -n 's/^Name: //p')
 if [ "${#ALL_PATCHES[@]}" -eq 0 ]; then
